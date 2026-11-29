@@ -1,128 +1,204 @@
-import os
-import json
-import time
-import hashlib
-from contextlib import asynccontextmanager
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-import asyncpg
-from fastapi.middleware.cors import CORSMiddleware
+import os, sqlite3, hashlib, base64, re
+from datetime import datetime
+from flask import Flask, request, session, jsonify, g
+from flask_socketio import SocketIO
+from werkzeug.security import generate_password_hash, check_password_hash
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad, unpad
 
-DATABASE_URL = os.environ.get("DATABASE_URL")
+BASE = os.path.dirname(os.path.abspath(__file__))
+DB = os.path.join(BASE, "messenger.db")
+SECRET = "messenger2026-secret-key"
+AES_KEY = hashlib.sha256((SECRET + "-aes").encode()).digest()
 
-class ConnectionManager:
-    def __init__(self):
-        self.active_connections: dict[str, WebSocket] = {}
-        self.spam_tracker = {}
-        
-    async def connect(self, login: str, websocket: WebSocket):
-        await websocket.accept()
-        self.active_connections[login] = websocket
-        
-    def disconnect(self, login: str):
-        if login in self.active_connections: del self.active_connections[login]
-            
-    async def send_personal_message(self, message: str, recipient: str):
-        if recipient in self.active_connections:
-            try: await self.active_connections[recipient].send_text(message)
-            except Exception: self.disconnect(recipient)
-            
-    def is_spam(self, login: str) -> bool:
-        now = time.time()
-        if login not in self.spam_tracker: self.spam_tracker[login] = []
-        self.spam_tracker[login] = [t for t in self.spam_tracker[login] if now - t < 5]
-        if len(self.spam_tracker[login]) >= 10: return True
-        self.spam_tracker[login].append(now)
-        return False
+app = Flask(__name__)
+app.secret_key = SECRET
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
 
-manager = ConnectionManager()
-db_pool = None
+def db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DB, check_same_thread=False)
+        g.db.row_factory = sqlite3.Row
+    return g.db
 
-async def init_db():
-    global db_pool
-    if not DATABASE_URL: return
+@app.teardown_appcontext
+def close_db(e=None):
+    d = g.pop("db", None)
+    if d: d.close()
+
+def init_db():
+    c = sqlite3.connect(DB)
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS users(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
+        phone TEXT UNIQUE,
+        password_hash TEXT NOT NULL,
+        first_name TEXT,
+        created TEXT
+    );
+    CREATE TABLE IF NOT EXISTS chats(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT DEFAULT 'private', name TEXT, pinned INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS chat_members(chat_id INTEGER, user_id INTEGER);
+    CREATE TABLE IF NOT EXISTS messages(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, sender_id INTEGER,
+        text BLOB, pinned INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, created TEXT
+    );
+    CREATE TABLE IF NOT EXISTS reactions(
+        message_id INTEGER, user_id INTEGER, emoji TEXT,
+        PRIMARY KEY(message_id, user_id, emoji)
+    );
+    """)
+    c.commit(); c.close()
+
+init_db()
+
+def enc(t):
+    ci = AES.new(AES_KEY, AES.MODE_CBC)
+    ct = ci.encrypt(pad(t.encode(), AES.block_size))
+    return base64.b64encode(ci.iv + ct)
+def dec(b):
     try:
-        db_pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5, statement_cache_size=0)
-        print("✅ Database ready!")
-    except Exception as e:
-        print(f"❌ DB Error: {e}")
+        raw = base64.b64decode(b); iv, ct = raw[:16], raw[16:]
+        return unpad(AES.new(AES_KEY, AES.MODE_CBC, iv).decrypt(ct), AES.block_size).decode()
+    except: return ""
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    await init_db()
-    yield
-    if db_pool: await db_pool.close()
+def valid_phone(phone):
+    # Простая валидация: только цифры, +, длина 10-15
+    if not phone: return True  # телефон необязателен
+    cleaned = re.sub(r'[^\d+]', '', phone)
+    return 7 <= len(cleaned) <= 15
 
-app = FastAPI(lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+@app.route("/api/login", methods=["POST"])
+def api_login():
+    d = request.json
+    row = db().execute("SELECT * FROM users WHERE username=?", (d["username"],)).fetchone()
+    if row and check_password_hash(row["password_hash"], d["password"]):
+        session["uid"] = row["id"]
+        return jsonify(ok=True, uid=row["id"], name=row["first_name"])
+    return jsonify(ok=False, error="Неверный логин/пароль")
 
-@app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
-    await websocket.accept()
-    login = None
+@app.route("/api/register", methods=["POST"])
+def api_register():
+    d = request.json
+    phone = d.get("phone", "").strip()
+    if not valid_phone(phone):
+        return jsonify(ok=False, error="Неверный формат телефона")
     try:
-        while True:
-            data = await websocket.receive_text()
-            if data == "ping": continue
-            parsed = json.loads(data)
-            action = parsed.get("action")
+        cur = db().execute("INSERT INTO users(username, phone, password_hash, first_name, created) VALUES(?,?,?,?,?)",
+                           (d["username"], phone or None, generate_password_hash(d["password"]),
+                            d["first_name"], datetime.now().isoformat()))
+        uid = cur.lastrowid
+        # Автоматически создаём "Избранное"
+        c = db().execute("INSERT INTO chats(type, name) VALUES('saved', 'Избранное')")
+        db().execute("INSERT INTO chat_members VALUES(?,?)", (c.lastrowid, uid))
+        db().commit()
+        # Авто-вход после регистрации
+        session["uid"] = uid
+        return jsonify(ok=True, uid=uid, name=d["first_name"])
+    except sqlite3.IntegrityError:
+        return jsonify(ok=False, error="Логин или телефон занят")
 
-            if action == "register":
-                user_login = parsed.get("login").lower()
-                pwd = parsed.get("password")
-                nick = parsed.get("nickname")
-                uname = parsed.get("username").lower()
-                bday = parsed.get("birthday")
-                lang = parsed.get("language", "en")
-                pwd_hash = hashlib.sha256(pwd.encode()).hexdigest()
-                
-                async with db_pool.acquire() as conn:
-                    try:
-                        await conn.execute("INSERT INTO users (login, password_hash, nickname, username, birthday, language) VALUES ($1, $2, $3, $4, $5, $6)", user_login, pwd_hash, nick, uname, bday, lang)
-                        await websocket.send_text(json.dumps({"status": "ok", "msg": "Account created"}))
-                    except asyncpg.exceptions.UniqueViolationError:
-                        await websocket.send_text(json.dumps({"status": "error", "msg": "Email/Phone or @username is already taken!"}))
+@app.route("/api/chats")
+def api_chats():
+    if "uid" not in session: return jsonify([])
+    uid = session["uid"]
+    rows = db().execute("SELECT c.id, c.name, c.pinned FROM chats c JOIN chat_members m ON m.chat_id=c.id WHERE m.user_id=? ORDER BY c.pinned DESC, c.id DESC", (uid,)).fetchall()
+    return jsonify([{"id": r["id"], "title": r["name"], "pinned": bool(r["pinned"])} for r in rows])
 
-            elif action == "login":
-                login = parsed.get("login").lower()
-                pwd = parsed.get("password")
-                pwd_hash = hashlib.sha256(pwd.encode()).hexdigest()
-                async with db_pool.acquire() as conn:
-                    user = await conn.fetchrow("SELECT * FROM users WHERE login=$1", login)
-                    if not user:
-                        await websocket.send_text(json.dumps({"status": "error", "msg": "User not found"})); continue
-                    
-                    if user["password_hash"] == 'BANNED':
-                        await websocket.send_text(json.dumps({"status": "error", "msg": "Your account has been banned due to multiple reports."})); continue
+@app.route("/api/messages/<int:cid>")
+def api_messages(cid):
+    if "uid" not in session: return jsonify([])
+    rows = db().execute("SELECT * FROM messages WHERE chat_id=? AND deleted=0 ORDER BY id ASC", (cid,)).fetchall()
+    out = []
+    for r in rows:
+        reacts = db().execute("SELECT emoji, COUNT(*) c, MAX(CASE WHEN user_id=? THEN 1 ELSE 0 END) mine FROM reactions WHERE message_id=? GROUP BY emoji",(session["uid"],r["id"])).fetchall()
+        sender = db().execute("SELECT first_name FROM users WHERE id=?", (r["sender_id"],)).fetchone()
+        out.append({
+            "id": r["id"], "sender_id": r["sender_id"], "sender_name": sender["first_name"] if sender else "?",
+            "text": dec(r["text"]), "time": r["created"][11:16], "pinned": r["pinned"],
+            "reactions": [{"emoji": x["emoji"], "count": x["c"], "mine": bool(x["mine"])} for x in reacts]
+        })
+    return jsonify(out)
 
-                    if user["password_hash"] != pwd_hash:
-                        await websocket.send_text(json.dumps({"status": "error", "msg": "Invalid password"})); continue
-                    
-                    manager.active_connections[login] = websocket
-                    await conn.execute("UPDATE users SET last_seen=NOW() WHERE login=$1", login)
-                    
-                    rooms = await conn.fetch("SELECT r.* FROM rooms r JOIN room_members m ON r.id = m.room_id WHERE m.user_login = $1", login)
-                    room_list = []
-                    for r in rooms:
-                        if not r["is_group"]:
-                            other = await conn.fetchval("SELECT user_login FROM room_members WHERE room_id=$1 AND user_login!=$2", r["id"], login)
-                            room_list.append({"id": r["id"], "name": other or "Deleted", "is_group": False})
-                        else: room_list.append({"id": r["id"], "name": r["name"], "is_group": True})
-                    
-                    blocked = [b["blocked_login"] for b in await conn.fetch("SELECT blocked_login FROM blocks WHERE owner_login=$1", login)]
-                    
-                    # Скрываем контакты в поиске, если пользователь включил это
-                    all_users = []
-                    for u in await conn.fetch("SELECT login, nickname, username, hide_contact FROM users WHERE login != $1", login):
-                        display_login = u["login"] if not u["hide_contact"] else u["username"]
-                        all_users.append({"login": display_login, "nickname": u["nickname"], "username": u["username"]})
-                    
-                    settings = {"hide_online": user["hide_online"], "auto_reply": user["auto_reply"], "nickname": user["nickname"], "username": user["username"], "language": user["language"], "hide_contact": user["hide_contact"]}
-                    
-                    await websocket.send_text(json.dumps({"status": "ok", "rooms": room_list, "all_users": all_users, "blocked": blocked, "settings": settings}))
+@app.route("/api/send", methods=["POST"])
+def api_send():
+    if "uid" not in session: return jsonify(ok=False)
+    d = request.json
+    db().execute("INSERT INTO messages(chat_id, sender_id, text, created) VALUES(?,?,?,?)",
+                 (d["chat_id"], session["uid"], enc(d["text"]), datetime.now().isoformat()))
+    db().commit()
+    socketio.emit("new_message", {"chat_id": d["chat_id"]})
+    return jsonify(ok=True)
 
-            elif action == "update_settings" and login:
-                async with db_pool.acquire() as conn:
-                    await conn.execute("UPDATE users SET hide_online=$1, auto_reply=$2, language=$3, hide_contact=$4 WHERE login=$5", parsed.get("hide_online", False), parsed.get("auto_reply", ""), parsed.get("language", "en"), parsed.get("hide_contact", False), login)
-                    await websocket.send_text(json.dumps({"status": "ok", "msg": "Settings saved"}))
-            
-            # ... (код report_user, start_dm, get_history, send_message остается таким же, как в прошлом сообщении) ...
+@app.route("/api/delete_msg", methods=["POST"])
+def api_delete_msg():
+    if "uid" not in session: return jsonify(ok=False)
+    d = request.json
+    db().execute("UPDATE messages SET deleted=1 WHERE id=? AND sender_id=?", (d["message_id"], session["uid"]))
+    db().commit()
+    socketio.emit("new_message", {"chat_id": d["chat_id"]})
+    return jsonify(ok=True)
+
+@app.route("/api/pin_msg", methods=["POST"])
+def api_pin_msg():
+    if "uid" not in session: return jsonify(ok=False)
+    d = request.json
+    db().execute("UPDATE messages SET pinned=1 WHERE id=?", (d["message_id"],))
+    db().commit()
+    socketio.emit("new_message", {"chat_id": d["chat_id"]})
+    return jsonify(ok=True)
+
+@app.route("/api/reaction", methods=["POST"])
+def api_reaction():
+    if "uid" not in session: return jsonify(ok=False)
+    d = request.json
+    ex = db().execute("SELECT 1 FROM reactions WHERE message_id=? AND user_id=? AND emoji=?", (d["message_id"], session["uid"], d["emoji"])).fetchone()
+    if ex:
+        db().execute("DELETE FROM reactions WHERE message_id=? AND user_id=? AND emoji=?", (d["message_id"], session["uid"], d["emoji"]))
+    else:
+        db().execute("INSERT INTO reactions VALUES(?,?,?)", (d["message_id"], session["uid"], d["emoji"]))
+    db().commit()
+    socketio.emit("new_message", {"chat_id": d["chat_id"]})
+    return jsonify(ok=True)
+
+@app.route("/api/find_user")
+def api_find_user():
+    if "uid" not in session: return jsonify(error="auth")
+    u = request.args.get("u", "").strip()
+    row = db().execute("SELECT id, username, first_name FROM users WHERE username=?", (u,)).fetchone()
+    if not row: return jsonify(error="Не найден")
+    if row["id"] == session["uid"]: return jsonify(error="Это ты")
+    return jsonify(user={"id": row["id"], "username": row["username"], "first_name": row["first_name"]})
+
+@app.route("/api/start_chat", methods=["POST"])
+def api_start_chat():
+    if "uid" not in session: return jsonify(error="auth")
+    d = request.json
+    other = d["user_id"]
+    me = session["uid"]
+    existing = db().execute("""SELECT c.id FROM chats c
+        JOIN chat_members a ON a.chat_id=c.id AND a.user_id=?
+        JOIN chat_members b ON b.chat_id=c.id AND b.user_id=?
+        WHERE c.type='private' LIMIT 1""", (me, other)).fetchone()
+    if existing: return jsonify(chat_id=existing["id"])
+    c = db().execute("INSERT INTO chats(type, name) VALUES('private', 'Диалог')")
+    cid = c.lastrowid
+    db().execute("INSERT INTO chat_members VALUES(?,?)", (cid, me))
+    db().execute("INSERT INTO chat_members VALUES(?,?)", (cid, other))
+    db().commit()
+    return jsonify(chat_id=cid)
+
+@app.route("/api/create_group", methods=["POST"])
+def api_create_group():
+    if "uid" not in session: return jsonify(ok=False)
+    d = request.json
+    c = db().execute("INSERT INTO chats(type, name) VALUES('group', ?)", (d["name"],))
+    cid = c.lastrowid
+    db().execute("INSERT INTO chat_members VALUES(?,?)", (cid, session["uid"]))
+    db().commit()
+    return jsonify(ok=True, chat_id=cid)
+
+if __name__ == "__main__":
+    socketio.run(app, host="0.0.0.0", port=5000, allow_unsafe_werkzeug=True, debug=False)
